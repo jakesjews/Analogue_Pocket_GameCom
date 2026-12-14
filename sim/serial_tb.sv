@@ -144,7 +144,10 @@ module gamecom_node #(parameter ROLE=0)(input clk,input reset,input run,output s
             if(rom_size!=2097152||{rom['h4714e],rom['h4714f],rom['h47150],rom['h47151]}!=32'hb017a800)
                 $fatal(1,"Expected Mortal Kombat Trilogy (USA) cartridge");
         end
-        @(negedge reset);repeat(4)@(negedge clk);
+        // We skip CPU warm-up below. Let the RAM reset sweep complete
+        // before writing the fixture through the save-state port.
+        @(negedge reset);
+        wait(!machine.u_cpu.iram_clearing_w && !machine.u_cpu.gp_store_init_active_q);
         if(mkt)begin
             put(0,8'h4e);put(1,8'h71);      // game's post-search handshake
             put(12,8'h40);put(2,8'hf0);put(3,8'h03); // 16-bit stack at 03f0

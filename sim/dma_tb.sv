@@ -45,6 +45,8 @@ module dma_tb;
     endtask
     reg [7:0] expected[0:8191];
     integer cases=0,read_waits=0,window_waits=0,prefetch_waits=0;
+    integer beats=0;
+    always @(posedge clk)if(phi0 && dut.u_cpu.dma_active_q)beats++;
     always @(posedge clk)if(phi0 && dut.u_cpu.dma_active_q && !rom_ready)begin
         case(dut.u_cpu.state_q)
             38:read_waits++;
@@ -53,20 +55,25 @@ module dma_tb;
         endcase
     end
     task blit(input integer mode,input integer sx,input integer dx,input integer width,
-              input integer height,input integer latency,input bit reverse_x);
+              input integer height,input integer latency,input bit reverse_x,
+              input bit compound=0,input bit page_b=1,input bit slow=0);
         integer src_stride,dst_stride,src_pixel,dst_pixel,sa,da,shift_src,shift_dst;
+        integer start_beat;
         reg [7:0] source_byte,actual;reg[1:0] pixel;
         @(negedge clk);reset=1;run_cpu=0;ss_active=0;delay_ticks=latency;
         repeat(300)@(negedge clk);reset=0;
-        // Source on page A, destination on page B, or external RAM for mode 3.
+        // Different data at each address and on each page catches stale
+        // destination reads when a transparent pixel preserves its color.
         for(integer i=0;i<8192;i++)begin
-            put(2,i,pattern(i));put(3,i,8'ha5);
-            save_mem[i]=(mode==3)?8'ha5:pattern(i);expected[i]=8'ha5;
+            expected[i]=compound ? ~pattern(i) : 8'ha5;
+            put(2,i,page_b ? pattern(i) : expected[i]);
+            put(3,i,page_b ? expected[i] : pattern(i));
+            save_mem[i]=(mode==3) ? expected[i] : pattern(i);
         end
-        put(4,31,0);put(4,32,8'h20); // fastest DMA, 200-pixel VRAM rows
-        put(4,34,8'h81|(mode<<1)|(reverse_x?8'h08:0));
+        put(4,31,slow?2:0);put(4,32,8'h20); // 200-pixel VRAM rows
+        put(4,34,{4'h8,reverse_x,mode[1:0],!compound});
         put(4,35,sx);put(4,36,2);put(4,37,width-1);put(4,38,height-1);
-        put(4,39,dx);put(4,40,4);put(4,41,8'he4);put(4,42,8'h10);put(4,43,2);
+        put(4,39,dx);put(4,40,4);put(4,41,compound?8'h1b:8'he4);put(4,42,8'h10);put(4,43,page_b?2:0);
         put(4,11,8'h10);put(4,103,1); // HALTed at FETCH_SETUP, DMA armed
         put(4,106,0);put(4,107,0);put(4,108,0);
         src_stride=(mode==1||mode==2)?64:50;dst_stride=(mode==3)?64:50;
@@ -75,14 +82,24 @@ module dma_tb;
             sa=(2+y)*src_stride+src_pixel/4;da=(4+y)*dst_stride+dst_pixel/4;
             source_byte=pattern(sa+((mode==1)?'h40000:0));
             shift_src=6-2*(src_pixel%4);shift_dst=6-2*(dst_pixel%4);
-            pixel=(source_byte>>shift_src)&3;
-            expected[da]=(expected[da]&~(3<<shift_dst))|(pixel<<shift_dst);
+            pixel=source_byte[shift_src+:2];
+            // Transparency is tested before palette lookup. Use the reversed
+            // palette in compound mode so opaque pixels can map to zero.
+            if(!compound || pixel!=0)begin
+                if(compound)pixel=3-pixel;
+                expected[da][shift_dst+:2]=pixel;
+            end
         end
+        start_beat=beats;
         @(negedge clk);ss_active=0;run_cpu=1;
         wait(dut.u_cpu.dma_active_q);wait(!dut.u_cpu.dma_active_q);
         @(negedge clk);run_cpu=0;
+        // Each aligned byte takes one shared read and one write, two beats each.
+        if(compound && mode==1 && !slow && latency==0 && !reverse_x &&
+           sx==0 && dx==0 && width%4==0 && beats-start_beat!=width*height)
+            $fatal(1,"Compound ROM transfer took %0d beats, expected %0d",beats-start_beat,width*height);
         for(integer i=0;i<8192;i++)begin
-            actual=(mode==3)?save_mem[i]:dut.u_vram1.mem_q[i];
+            actual=(mode==3)?save_mem[i]:(page_b?dut.u_vram1.mem_q[i]:dut.u_vram0.mem_q[i]);
             if(actual!==expected[i])$fatal(1,"DMA mode=%0d sx=%0d dx=%0d size=%0dx%0d delay=%0d reverse=%0d byte=%h got=%h expected=%h",
                 mode,sx,dx,width,height,latency,reverse_x,i,actual,expected[i]);
         end
@@ -100,6 +117,19 @@ module dma_tb;
         blit(0,1,2,19,2,100000,0); // VRAM ignores ROM ready
         blit(2,0,0,32,2,100000,0); // RAM prefetch ignores ROM ready
         blit(3,1,2,19,2,100000,0); // VRAM to RAM
+        // All source and destination phases, including a held source byte,
+        // an additional source read, and waits with the VRAM bus selected.
+        for(integer sx=0;sx<4;sx++)for(integer dx=0;dx<4;dx++)begin
+            blit(1,sx,dx,23,2,0,0,.compound(1));
+            blit(1,sx,dx,17,3,20,0,.compound(1),.page_b(0));
+            blit(1,31-sx,dx,22,2,20,1,.compound(1));
+            blit(1,sx,dx,1,1,40,0,.compound(1));
+        end
+        blit(1,0,0,200,8,0,0,.compound(1));
+        blit(1,1,2,19,2,20,0,.compound(1),.slow(1));
+        blit(0,1,2,19,2,100000,0,.compound(1));
+        blit(2,0,0,32,2,100000,0,.compound(1));
+        blit(3,1,2,19,2,100000,0,.compound(1));
         if(read_waits==0||window_waits==0||prefetch_waits==0)$fatal(1,"Missing wait-path coverage");
         $display("PASS %0d DMA cases; wait beats read=%0d window=%0d prefetch=%0d",cases,read_waits,window_waits,prefetch_waits);$finish;
     end

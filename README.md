@@ -59,7 +59,7 @@ How the port works, how to build and test it, and the record of what has been ch
 
 This port is built from the following work. Upstream copyright and license headers are kept in each file.
 
-- **Game.com core** (`src/fpga/rtl/`): Kitrinx, [MiSTer-devel/GameCom_MiSTer](https://github.com/MiSTer-devel/GameCom_MiSTer) at commit `96ed90ec865302d5eb5a0aa8336844dbfb4a5342`. GPL-2.0, from the upstream `LICENSE`. Three files are modified for the Pocket; `docs/PORT.md` lists the changes.
+- **Game.com core** (`src/fpga/rtl/`): Kitrinx, [MiSTer-devel/GameCom_MiSTer](https://github.com/MiSTer-devel/GameCom_MiSTer) at commit `96ed90ec865302d5eb5a0aa8336844dbfb4a5342`. GPL-2.0, from the upstream `LICENSE`. [Port notes](docs/PORT.md#changes-to-upstream-code) list the Pocket changes.
 - **Cheat engine** (`src/fpga/rtl/gamecom_cheat_engine.sv`, included but disabled): Kitrinx, following the MiSTer cheat-engine convention. GPL-2.0.
 - **Block RAM wrapper** (`src/fpga/rtl/Mem/bram.vhd`): a common MiSTer project file with no author recorded, shipped with GameCom_MiSTer. GPL-2.0.
 - **PSRAM controller** (`src/fpga/pocket/psram.sv`, unmodified): Adam Gastineau, [agg23/openfpga-SNES](https://github.com/agg23/openfpga-SNES) at commit `ad9fed4e9cbeee56f624ffcffc6477b2908daa3d`. MIT; the notice is kept in the file.

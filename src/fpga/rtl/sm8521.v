@@ -493,18 +493,13 @@ module sm8521
 	reg [3:0] pair_base_q;
 	reg [5:0] op_class_q;
 
-	// Operand reads for the current beat, filled at the top of the CPU block.
-	// Every direct address the execute stage can use is settled before the
-	// beat starts, so the address decode runs once per port here instead of
-	// once at every use.
+	// Two word reads cover the widest instruction (word register/register).
+	// Other classes reuse the same byte ports with different addresses.
 	reg [7:0] iram_stored_v;
-	reg [7:0] rd_op0_v;
-	reg [7:0] rd_op0_hi_v;
-	reg [7:0] rd_op1_v;
-	reg [7:0] rd_op1_hi_v;
-	reg [7:0] rd_tgt_v;
-	reg [7:0] rd_tgt_hi_v;
-	reg [7:0] rd_ind_v;
+	wire [7:0] rd_op0_v;
+	wire [7:0] rd_op0_hi_v;
+	wire [7:0] rd_op1_v;
+	wire [7:0] rd_op1_hi_v;
 	reg [7:0] rmb_ptr_v;
 	reg [7:0] rmb_index_v;
 	reg [7:0] rmb_addr_v;
@@ -722,14 +717,17 @@ module sm8521
 	reg [7:0] sfr_hole_5b_q;
 	reg [7:0] sfr_hole_5c_q;
 	reg [7:0] sfr_hole_5d_q;
-	reg [7:0] iram_lo_shadow_q [0:127];
+	// Each entry holds {valid, address, byte}. A word can write two
+	// addresses and DIV can also write a remainder in the same beat.
+	reg [15:0] iram_write_q [0:2];
+	reg [7:0] iram_clear_q;
+	wire iram_clearing_w = !iram_clear_q[7];
 `ifndef SYNTHESIS
 	reg [7:0] lowmem_q [0:255];
 	integer reg_reset_i;
 	integer sfr_shadow_reset_i;
 	integer lowmem_reset_i;
 `endif
-	integer iram_lo_shadow_reset_i;
 	integer sg_reset_i;
 
 	assign a_o = a_q;
@@ -816,7 +814,7 @@ module sm8521
 		ss_scalar_sel_w ? savestate_scalar_read(savestate_addr_i[7:0]) :
 		ss_sound_sel_w ? sound_ss_rdata_w :
 		ss_timers_sel_w ? timers_ss_rdata_w :
-		ss_iram_direct_low_sel_w ? iram_lo_shadow_q[ss_iram_addr_w[6:0]] :
+		ss_iram_direct_low_sel_w ? rd_op0_v :
 		ss_iram_sel_w ? ram_rdata_w :
 		ss_gp_sel_w ? gp_ss_rdata_w :
 		8'h00;
@@ -974,6 +972,7 @@ module sm8521
 	// warm boot, so the BIOS does not see a stale power-on flag. The byte that
 	// was actually stored is left in iram_stored_v.
 	task write_iram_shadow;
+		input [1:0] slot;
 		input [7:0] addr;
 		input [7:0] data;
 		begin
@@ -982,7 +981,7 @@ module sm8521
 				iram_stored_v = {data[7:2], 1'b0, data[0]};
 				warm_boot_sysflag_turnon_suppress_q <= 1'b0;
 			end
-			iram_lo_shadow_q[addr[6:0]] <= iram_stored_v;
+			iram_write_q[slot] <= {1'b1, addr[6:0], iram_stored_v};
 `ifndef SYNTHESIS
 			lowmem_q[addr] <= iram_stored_v;
 `endif
@@ -1841,16 +1840,92 @@ module sm8521
 	//========================================================================
 	function [7:0] direct_read;
 		input [7:0] addr;
+		input [7:0] iram_data;
 		begin
 			if (addr < 8'h10) begin
 				direct_read = gp_read(addr[3:0]);
 			end else if (addr[7]) begin
-				direct_read = iram_lo_shadow_q[addr[6:0]];
+				direct_read = iram_data;
 			end else begin
 				direct_read = read_sfr(addr);
 			end
 		end
 	endfunction
+
+	// Bus sampling and execute use opposite phases. A paused save-state
+	// read can borrow the same port, including the low IRAM bypass.
+	wire [7:0] read0_addr_w = ss_iram_direct_low_sel_w ? {1'b1, ss_iram_addr_w[6:0]} :
+		(state_q == ST_EXECUTE) ? operand0_q : access_addr_q[7:0];
+	wire read_target_w = (op_class_q == CLASS_MOVM_MASK) || (op_class_q == CLASS_WORD_IMM_OP);
+	wire read_indirect_w = (op_class_q == CLASS_INDIRECT_REG_OP) || (op_class_q == CLASS_RI_BIT_MODIFY) ||
+		(op_class_q == CLASS_BYTE_INDIRECT_OP) || (op_class_q == CLASS_INDIRECT_CMP);
+	wire [7:0] read1_base_w = read_target_w ? target_addr_q : operand1_q;
+
+	always @(*) begin
+		// Register-indirect addressing, shared by the classes that use it.
+		// operand0_q[7:6] is the mode and operand0_q[2:0] the pointer register:
+		//
+		//   00  @Rn        01  @Rn+ (post-increment)
+		//   10  @Rn + d8   11  @-Rn (pre-decrement)
+		//
+		// The indexed form runs a second stage, after the displacement byte has
+		// been fetched, pointing with target_addr_q[2:0] instead.
+		rmb_ptr_v   = gp_read({1'b0, operand0_q[2:0]});
+		rmb_index_v = gp_read({1'b0, target_addr_q[2:0]});
+		rmb_addr_v  = (operand0_q[7:6] == 2'b11) ? rmb_ptr_v - 8'h01 : rmb_ptr_v;
+
+		// Indirect address for the second read port.
+		case (op_class_q)
+			// PUSH @Rr and the indirect unary group point with operand0_q[5:3].
+			CLASS_INDIRECT_REG_OP: indirect_addr_v = gp_read({1'b0, operand0_q[5:3]});
+			// The bit-modify form indexes that same pointer with operand1_q.
+			CLASS_RI_BIT_MODIFY: indirect_addr_v = operand1_q + gp_read({1'b0, operand0_q[5:3]});
+			// The displacement is the freshly fetched byte here, and the byte
+			// stashed in mem_byte_q in the two classes below.
+			CLASS_BYTE_INDIRECT_OP: indirect_addr_v = (op_stage_q == 3'b000) ? rmb_addr_v :
+				(operand0_q + ((target_addr_q[2:0] != 3'b000) ? rmb_index_v : 8'h00));
+			CLASS_INDIRECT_CMP, CLASS_INDIRECT_MOV:
+				indirect_addr_v = (op_stage_q == 3'b000) ? rmb_addr_v :
+					(mem_byte_q + rmb_index_v);
+			default: indirect_addr_v = rmb_addr_v;
+		endcase
+	end
+
+	// Addresses settle between phi0 and phi1. Use the intervening system
+	// clock to read the four copies of 0080h..00FFh. The GP and peripheral
+	// register reads still see the live values at the sampling edge.
+	wire [7:0] read_addr_w [0:3];
+	wire [7:0] iram_byte_w [0:3];
+	assign read_addr_w[0] = read0_addr_w;
+	assign read_addr_w[1] = operand0_q + 8'h01;
+	assign read_addr_w[2] = read_indirect_w ? indirect_addr_v : read1_base_w;
+	assign read_addr_w[3] = read1_base_w + 8'h01;
+
+	// Fill the low bytes during the existing reset warm-up. SYSFLAG bit 0
+	// is the SDK's cold-boot hint. Warm resets leave the contents alone.
+	wire [15:0] iram_commit_w = iram_clearing_w ?
+		{1'b1, iram_clear_q[6:0], 7'd0, iram_clear_q[6:0] == 7'h3c} :
+		ss_iram_direct_low_sel_w ? {savestate_wr_i, ss_iram_addr_w[6:0], savestate_wdata_i} :
+		iram_write_q[0];
+
+	genvar port;
+	generate for (port = 0; port < 4; port = port + 1) begin : g_direct
+		(* ramstyle = "M10K, no_rw_check" *) reg [7:0] mem [0:127];
+		reg [7:0] data_q, forward_data_q;
+		reg forward_q;
+		always @(posedge clk_sys_i) begin
+			if (iram_commit_w[15]) mem[iram_commit_w[14:8]] <= iram_commit_w[7:0];
+			data_q <= mem[read_addr_w[port][6:0]];
+			forward_q <= iram_commit_w[15] && (iram_commit_w[14:8] == read_addr_w[port][6:0]);
+			forward_data_q <= iram_commit_w[7:0];
+		end
+		assign iram_byte_w[port] = forward_q ? forward_data_q : data_q;
+	end endgenerate
+
+	assign rd_op0_v    = direct_read(read_addr_w[0], iram_byte_w[0]);
+	assign rd_op0_hi_v = direct_read(read_addr_w[1], iram_byte_w[1]);
+	assign rd_op1_v    = direct_read(read_addr_w[2], iram_byte_w[2]);
+	assign rd_op1_hi_v = direct_read(read_addr_w[3], iram_byte_w[3]);
 
 	// Reading URDR clears its receive flag and reading URSR clears its error
 	// flags, so a second read of 2DH collapsed into the same beat has to see
@@ -3097,13 +3172,12 @@ module sm8521
 	reg [7:0] access_rdata_raw_w;
 	always @* begin
 		case (access_kind_q)
-			AK_GP: access_rdata_raw_w = gp_read(access_addr_q[3:0]);
-			AK_SFR: access_rdata_raw_w = read_sfr(access_addr_q[7:0]);
+			AK_GP, AK_SFR: access_rdata_raw_w = rd_op0_v;
 			AK_IRAM: begin
 				if (rtc_iram_addr(access_addr_q)) begin
 					access_rdata_raw_w = rtc_shadow_read(access_addr_q);
 				end else if (access_addr_q[15:8] == 8'h00) begin
-					access_rdata_raw_w = iram_lo_shadow_q[access_addr_q[6:0]];
+					access_rdata_raw_w = rd_op0_v;
 				end else begin
 					access_rdata_raw_w = ram_rdata_w;
 				end
@@ -3495,21 +3569,22 @@ module sm8521
 	// three times instead of at every call site.
 	task apply_pending_writes;
 		begin
-			if (dwr_count_v > 2'd0) apply_direct_write(dwr_addr0_v, dwr_data0_v);
-			if (dwr_count_v > 2'd1) apply_direct_write(dwr_addr1_v, dwr_data1_v);
-			if (dwr_count_v > 2'd2) apply_direct_write(dwr_addr2_v, dwr_data2_v);
+			if (dwr_count_v > 2'd0) apply_direct_write(2'd0, dwr_addr0_v, dwr_data0_v);
+			if (dwr_count_v > 2'd1) apply_direct_write(2'd1, dwr_addr1_v, dwr_data1_v);
+			if (dwr_count_v > 2'd2) apply_direct_write(2'd2, dwr_addr2_v, dwr_data2_v);
 			dwr_count_v = 2'd0;
 		end
 	endtask
 
 	task apply_direct_write;
+		input [1:0] slot;
 		input [7:0] addr;
 		input [7:0] data;
 		begin
 			if (addr < 8'h10) begin
 				gp_write(addr[3:0], data);
 			end else if (addr[7]) begin
-				write_iram_shadow(addr, data);
+				write_iram_shadow(slot, addr, data);
 				ram_addr_q <= {2'b00, addr};
 				ram_wdata_q <= iram_stored_v;
 				ram_wren_q <= 1'b1;
@@ -4560,6 +4635,24 @@ module sm8521
 		end
 	endtask
 
+	// Experiment: in ROM compound mode the destination byte can be read
+	// on the VRAM bus during the external source beat. Keep the serial
+	// path where a second access would also need cheat address lookup.
+	wire dma_parallel_read_w = !ENABLE_CHEATS && (dma_mode_q == 2'b01) &&
+		!dma_ctl_q[0] && (lcc_q[3:1] == 3'b000);
+
+	task begin_dma_source_phase;
+		begin
+			idle_bus();
+			if (dma_parallel_read_w) begin
+				va_q <= dma_dst_addr_q[12:0];
+				vce0b_q <= dma_dmvp_q[1];
+				vce1b_q <= !dma_dmvp_q[1];
+				vrdb_q <= 1'b0;
+			end
+		end
+	endtask
+
 	task prepare_dma_packet;
 		input [7:0] current_byte_i;
 		input [7:0] next_byte_i;
@@ -4574,6 +4667,9 @@ module sm8521
 			dma_packet_byte_q <= packet_byte_v;
 			if (full_byte_v && dma_ctl_q[0]) begin
 				mem_byte_q <= dma_map_byte(dma_dmpl_q, packet_byte_v);
+				state_q <= ST_DMA_WRITE_SETUP;
+			end else if (dma_parallel_read_w) begin
+				mem_byte_q <= vd_din_i;
 				state_q <= ST_DMA_WRITE_SETUP;
 			end else begin
 				state_q <= ST_DMA_DEST_SETUP;
@@ -5026,14 +5122,14 @@ module sm8521
 	function [7:0] debug_direct_read;
 		input [7:0] addr;
 		begin
-			debug_direct_read = direct_read(addr);
+			debug_direct_read = direct_read(addr, g_direct[0].mem[addr[6:0]]);
 		end
 	endfunction
 
 	function [7:0] debug_lowmem_read;
 		input [7:0] addr;
 		begin
-			debug_lowmem_read = direct_read(addr);
+			debug_lowmem_read = direct_read(addr, g_direct[0].mem[addr[6:0]]);
 		end
 	endfunction
 
@@ -5050,7 +5146,10 @@ module sm8521
 		begin
 			u_iram.mem_q[addr] = data;
 			if (addr[9:7] == 3'b001) begin
-				iram_lo_shadow_q[addr[6:0]] = data;
+				g_direct[0].mem[addr[6:0]] = data;
+				g_direct[1].mem[addr[6:0]] = data;
+				g_direct[2].mem[addr[6:0]] = data;
+				g_direct[3].mem[addr[6:0]] = data;
 				lowmem_q[addr[7:0]] = data;
 			end
 		end
@@ -5136,45 +5235,6 @@ module sm8521
 		dwr_addr2_v = 8'h00;
 		dwr_data2_v = 8'h00;
 
-		// Register-indirect addressing, shared by the classes that use it.
-		// operand0_q[7:6] is the mode and operand0_q[2:0] the pointer register:
-		//
-		//   00  @Rn        01  @Rn+ (post-increment)
-		//   10  @Rn + d8   11  @-Rn (pre-decrement)
-		//
-		// The indexed form runs a second stage, after the displacement byte has
-		// been fetched, pointing with target_addr_q[2:0] instead.
-		rmb_ptr_v   = gp_read({1'b0, operand0_q[2:0]});
-		rmb_index_v = gp_read({1'b0, target_addr_q[2:0]});
-		rmb_addr_v  = (operand0_q[7:6] == 2'b11) ? rmb_ptr_v - 8'h01 : rmb_ptr_v;
-
-		// The address rd_ind_v reads this beat.
-		case (op_class_q)
-			// PUSH @Rr and the indirect unary group point with operand0_q[5:3].
-			CLASS_INDIRECT_REG_OP: indirect_addr_v = gp_read({1'b0, operand0_q[5:3]});
-			// The bit-modify form indexes that same pointer with operand1_q.
-			CLASS_RI_BIT_MODIFY: indirect_addr_v = operand1_q + gp_read({1'b0, operand0_q[5:3]});
-			// The displacement is the freshly fetched byte here, and the byte
-			// stashed in mem_byte_q in the two classes below.
-			CLASS_BYTE_INDIRECT_OP: indirect_addr_v = (op_stage_q == 3'b000) ? rmb_addr_v :
-				(operand0_q + ((target_addr_q[2:0] != 3'b000) ? rmb_index_v : 8'h00));
-			CLASS_INDIRECT_CMP, CLASS_INDIRECT_MOV:
-				indirect_addr_v = (op_stage_q == 3'b000) ? rmb_addr_v :
-					(mem_byte_q + rmb_index_v);
-			default: indirect_addr_v = rmb_addr_v;
-		endcase
-
-		// Every direct address the execute stage can read is settled before the
-		// beat starts, so all seven ports are filled here and the SFR read
-		// decode exists seven times rather than at forty call sites.
-		rd_op0_v    = direct_read(operand0_q);
-		rd_op0_hi_v = direct_read(operand0_q + 8'h01);
-		rd_op1_v    = direct_read(operand1_q);
-		rd_op1_hi_v = direct_read(operand1_q + 8'h01);
-		rd_tgt_v    = direct_read(target_addr_q);
-		rd_tgt_hi_v = direct_read(target_addr_q + 8'h01);
-		rd_ind_v    = direct_read(indirect_addr_v);
-
 		// The LCDC keeps fetching its scanline through idle bus beats, and
 		// idle_bus is inlined at every idle state, so its address is resolved
 		// here rather than in all forty-seven copies.
@@ -5194,13 +5254,24 @@ module sm8521
 			savestate_clock_frozen_q <= 1'b1;
 		end
 
+		// Drain in program order on the otherwise unused system clocks.
+		// Two-byte writes finish by the next CPU beat. DIV's third byte
+		// lands during its internal stall. Later writes win on aliases.
+		iram_write_q[0] <= iram_write_q[1];
+		iram_write_q[1] <= iram_write_q[2];
+		iram_write_q[2] <= 16'd0;
+		if (!resetb_i) begin
+			iram_clear_q <= {warm_boot_i, 7'd0};
+			iram_write_q[0] <= 16'd0;
+			iram_write_q[1] <= 16'd0;
+		end else if (iram_clearing_w) begin
+			iram_clear_q <= iram_clear_q + 8'd1;
+		end
+
 		if (savestate_active_i) begin
 			// ---- Savestate writes and warm-boot seeding ----
 			if (savestate_wr_i && ss_scalar_sel_w) begin
 				savestate_scalar_write(savestate_addr_i[7:0], savestate_wdata_i);
-			end
-			if (savestate_wr_i && ss_iram_sel_w && (ss_iram_addr_w[9:7] == 3'b001)) begin
-				iram_lo_shadow_q[ss_iram_addr_w[6:0]] <= savestate_wdata_i;
 			end
 		end else if (!resetb_i) begin
 			savestate_pause_ready_q <= 1'b0;
@@ -5216,14 +5287,6 @@ module sm8521
 				sfr_shadow_q[sfr_shadow_reset_i] <= 8'hFF;
 			end
 `endif
-			if (!warm_boot_i) begin
-				for (iram_lo_shadow_reset_i = 0; iram_lo_shadow_reset_i < 128; iram_lo_shadow_reset_i = iram_lo_shadow_reset_i + 1) begin
-					iram_lo_shadow_q[iram_lo_shadow_reset_i] <= 8'h00;
-				end
-				// SDK sources document SYSFLAG bit 0 as "1 = initialize from power on".
-				// Only seed that cold-boot hint on an actual power-style reset.
-				iram_lo_shadow_q[7'h3C] <= 8'h01;
-			end
 `ifndef SYNTHESIS
 			if (!warm_boot_i) begin
 				for (lowmem_reset_i = 0; lowmem_reset_i < 256; lowmem_reset_i = lowmem_reset_i + 1) begin
@@ -5400,7 +5463,7 @@ module sm8521
 							idle_bus();
 							if (((warmup_q == 18'd0) ||
 								(phi0_ce_i && (warmup_q == 18'd1))) &&
-								!gp_store_init_active_q) begin
+								!gp_store_init_active_q && !iram_clearing_w) begin
 								state_q <= ST_FETCH_SETUP;
 							end
 						end
@@ -5408,7 +5471,7 @@ module sm8521
 						ST_FETCH_SETUP: begin
 							begin : st_fetch_setup_logic
 								idle_bus();
-								if (savestate_pause_req_i && !dma_active_q && (warmup_q == 18'd0) && !gp_store_init_active_q && !wdt_reset_pending_q) begin
+								if (savestate_pause_req_i && !dma_active_q && (warmup_q == 18'd0) && !gp_store_init_active_q && !iram_clearing_w && !wdt_reset_pending_q) begin
 									savestate_pause_ready_q <= 1'b1;
 								end else if (stopped_q) begin
 									if (wdt_pending_q || nmi_pending_q) begin
@@ -5697,7 +5760,7 @@ module sm8521
 									end
 									// Only page zero is shadowed.
 									if (access_addr_q[15:8] == 8'h00) begin
-										write_iram_shadow(access_addr_q[7:0], access_wdata_q);
+										write_iram_shadow(2'd0, access_addr_q[7:0], access_wdata_q);
 									end
 								end
 								default: begin
@@ -5765,7 +5828,7 @@ module sm8521
 						ST_DMA_READ_SETUP: begin
 							begin : st_dma_read_setup_logic
 								reg [2:0] packet_pixels_v;
-								idle_bus();
+								begin_dma_source_phase();
 								packet_pixels_v = dma_packet_pixel_count(dma_dst_x_q[1:0], dma_line_count_q);
 								if (dma_src_byte_valid_q) begin
 									if (dma_packet_needs_next_source(dma_src_phase_q, packet_pixels_v, dma_ctl_q[3])) begin
@@ -5807,7 +5870,7 @@ module sm8521
 						end
 
 						ST_DMA_WINDOW_SETUP: begin
-							idle_bus();
+							begin_dma_source_phase();
 							begin_dma_next_source_read();
 							state_q <= ST_DMA_WINDOW_SAMPLE;
 						end
@@ -5832,34 +5895,23 @@ module sm8521
 						end
 
 						ST_DMA_DEST_SAMPLE: begin
-							begin : st_dma_dest_sample_logic
-								reg [7:0] dst_byte_v;
-								reg [7:0] out_byte_v;
-								dst_byte_v = access_rdata_cheat_w;
-								if ((dma_dst_x_q[1:0] == 2'b00) && (dma_packet_pixels_q == 3'd4)) begin
-									if (dma_ctl_q[0]) begin
-										out_byte_v = dma_map_byte(dma_dmpl_q, dma_packet_byte_q);
-									end else begin
-										out_byte_v = dma_compound_merge(dma_dmpl_q, dma_packet_byte_q, dst_byte_v);
-									end
-								end else begin
-									out_byte_v = dma_packet_merge(
-										dma_dmpl_q,
-										dma_packet_byte_q,
-										dst_byte_v,
-										dma_dst_x_q[1:0],
-										dma_packet_pixels_q,
-										dma_ctl_q[0]
-									);
-								end
-								mem_byte_q <= out_byte_v;
-								state_q <= ST_DMA_WRITE_SETUP;
-							end
+							mem_byte_q <= access_rdata_cheat_w;
+							state_q <= ST_DMA_WRITE_SETUP;
 						end
 
-						ST_DMA_WRITE_SETUP: begin
+						ST_DMA_WRITE_SETUP: begin : st_dma_write_setup_logic
+							reg [7:0] out_byte_v;
+							// A full overwrite is already mapped (including prefetch).
+							// Otherwise mem_byte_q holds the destination for the merge.
+							if ((dma_dst_x_q[1:0] == 2'b00) && (dma_packet_pixels_q == 3'd4)) begin
+								out_byte_v = dma_ctl_q[0] ? mem_byte_q :
+									dma_compound_merge(dma_dmpl_q, dma_packet_byte_q, mem_byte_q);
+							end else begin
+								out_byte_v = dma_packet_merge(dma_dmpl_q, dma_packet_byte_q,
+									mem_byte_q, dma_dst_x_q[1:0], dma_packet_pixels_q, dma_ctl_q[0]);
+							end
 							idle_bus();
-							begin_write(dma_dest_cpu_addr(dma_mode_q, dma_dmvp_q[1], dma_dst_addr_q), mem_byte_q);
+							begin_write(dma_dest_cpu_addr(dma_mode_q, dma_dmvp_q[1], dma_dst_addr_q), out_byte_v);
 							if (dma_direct_prefetch_eligible_w) begin
 								// The external and VRAM buses start together and remain asserted
 								// through the following common sample/completion cycle.
@@ -6465,7 +6517,7 @@ module sm8521
 										eff_addr_q <= next_sp_v;
 										// PUSH @Rr pushes the byte the register points at,
 										// like every other sub-op in this opcode.
-										mem_byte_q <= rd_ind_v;
+										mem_byte_q <= rd_op1_v;
 										op_stage_q <= 3'b011;
 										return_state_q <= ST_EXECUTE;
 										state_q <= ST_MEM_WRITE_SETUP;
@@ -6478,7 +6530,7 @@ module sm8521
 											opcode_q,
 											operand0_q[2:0],
 											gp_read({1'b0, operand0_q[5:3]}),
-											rd_ind_v
+											rd_op1_v
 										);
 										op_stage_q <= 3'b000;
 										enter_core_stall(
@@ -6516,7 +6568,7 @@ module sm8521
 										reg [7:0] addr_v;
 										reg [7:0] value_v;
 										addr_v = operand1_q + gp_read({1'b0, operand0_q[5:3]});
-										value_v = rd_ind_v;
+										value_v = rd_op1_v;
 										apply_direct_read_side_effects(addr_v);
 										if (opcode_q == 8'h1C) begin
 											direct_write(addr_v, value_v & ~(8'h01 << operand0_q[2:0]));
@@ -6611,9 +6663,9 @@ module sm8521
 									end else begin
 										apply_direct_read_side_effects(indirect_addr_v);
 										if (opcode_q <= 8'h27) begin
-											exec_mem_byte_alu(opcode_q, {1'b0, desc_v[5:3]}, rd_ind_v);
+											exec_mem_byte_alu(opcode_q, {1'b0, desc_v[5:3]}, rd_op1_v);
 										end else begin
-											gp_write({1'b0, desc_v[5:3]}, rd_ind_v);
+											gp_write({1'b0, desc_v[5:3]}, rd_op1_v);
 										end
 									end
 									op_stage_q <= 3'b000;
@@ -6847,7 +6899,7 @@ module sm8521
 										update_rmb_pointer();
 									end
 									apply_direct_read_side_effects(indirect_addr_v);
-									flags_cmp8(rd_ind_v,
+									flags_cmp8(rd_op1_v,
 										(op_stage_q == 3'b000) ? operand1_q : operand0_q);
 									op_stage_q <= 3'b000;
 									// Updating the pointer costs one more cycle.
@@ -6893,7 +6945,7 @@ module sm8521
 									begin : class_movm_mask
 										reg [7:0] target_v;
 										reg [7:0] source_v;
-										target_v = rd_tgt_v;
+										target_v = rd_op1_v;
 										apply_direct_read_side_effects(target_addr_q);
 										if (opcode_q == 8'h5E) begin
 											source_v = rd_op0_v;
@@ -6931,7 +6983,7 @@ module sm8521
 									op_stage_q <= 3'b001;
 									state_q <= ST_OP_READ16H_SETUP;
 								end else begin
-									exec_word_imm_op(opcode_q, target_addr_q, {rd_tgt_v, rd_tgt_hi_v}, {operand0_q, operand1_q});
+									exec_word_imm_op(opcode_q, target_addr_q, {rd_op1_v, rd_op1_hi_v}, {operand0_q, operand1_q});
 									op_stage_q <= 3'b000;
 									case (opcode_q)
 										8'h68: enter_core_stall(core_fetch_resume_stall(4'd1), ST_FETCH_SETUP);
