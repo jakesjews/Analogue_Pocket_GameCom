@@ -14,7 +14,7 @@ JTAG loading is the exception: openFPGALoader found the USB-Blaster (`09fb:6001`
 
 ## Simulation benches
 
-All eleven benches in the [build instructions](BUILDING.md#simulation) passed with Verilator 5.054 after the low IRAM and compound DMA changes. The separate Mortal Kombat Trilogy ROM test below was last run for 0.3.3. `setup_tb` runs the real `core_top` and `core_bridge_cmd` with the PLL and data-table RAM modeled.
+All eleven benches in the [build instructions](BUILDING.md#simulation) passed with Verilator 5.054 on 2026-12-18 for 0.3.4. The separate Mortal Kombat Trilogy ROM test below was last run for 0.3.3. `setup_tb` runs the real `core_top` and `core_bridge_cmd` with the PLL and data-table RAM modeled.
 
 - `rom_tb`, cartridge loading and reads:
   - Two bursts totaling 1200 words cross the loader FIFO's wrap boundary into the PSRAM pin model without overflow and read back byte by byte, in both cartridge slots.
@@ -74,7 +74,7 @@ On 2026-12-13 a local Verilator harness drove the modified CPU and the CPU from 
 - The full Pocket wrapper with the BIOS and Lights Out loaded passed `boot_tb +MEMORIES +RUN_MS=1200`. It captured and restored a live Memory during boot and checked 75 frames. The CPUs matched throughout the run. A separate run resumed the exported checkpoint, completed another live round trip and checked 25 frames.
 - In 32 generated instruction streams, all four copies of the direct window matched the original register array at 95,167 instruction fetches. The two-console serial test also passed with both CPUs compared on each console.
 
-These comparisons check compatibility with 0.3.3. The modified core has not been tested on a physical Pocket.
+These comparisons check compatibility with 0.3.3 in simulation.
 
 ## Full system in simulation
 
@@ -98,9 +98,11 @@ Not covered:
 
 ## Build and timing
 
-### Compound ROM DMA test build
+### Version 0.3.4
 
-The 2026-12-14 test build used Quartus Prime Lite 17.0.2 on Ubuntu with seed 2. The build copy used the older `TIMEQUEST_MULTICORNER_ANALYSIS` spelling. The repository retains the Quartus 18.1 setting.
+Version 0.3.4 uses the same bitstream as `0.3.3-dma-test` (SHA-256 `4bbceafb4b160bfba262b28ffa311f8d92ac1db025fb571c2aa3cadfa2adab7e`). Only the release metadata changed in the ZIP. Cartridge loading still performs a cold reset.
+
+The 2026-12-14 build used Quartus Prime Lite 17.0.2 on Ubuntu with seed 2. The build copy used the older `TIMEQUEST_MULTICORNER_ANALYSIS` spelling. The repository retains the Quartus 18.1 setting.
 
 - The fitter used 11,398 of 18,480 ALMs (62%), 4,882 registers and 173 of 308 RAM blocks.
 - All 60 constrained groups passed. Minimum setup, hold and pulse-width slack were 0.786, 0.118 and 0.833 ns respectively.

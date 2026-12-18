@@ -9,8 +9,8 @@
       "description": "Tiger Game.com. MiSTer core by Kitrinx; Pocket port.",
       "author": "jakesjews",
       "url": "https://github.com/jakesjews/Analogue_Pocket_GameCom",
-      "version": "0.3.3",
-      "date_release": "2026-10-21"
+      "version": "0.3.4",
+      "date_release": "2026-12-18"
     },
     "framework": {
       "target_product": "Analogue Pocket",
